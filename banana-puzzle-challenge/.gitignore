@@ -1,0 +1,14 @@
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Logs & Temp files
+*.log
+*.tmp
+*.bak
+
+# Environment overrides
+.env

@@ -161,17 +161,34 @@ Stores unlocked achievements for each player.
 | Endpoint | Method | Parameters | Description |
 |---|---|---|---|
 | `api/puzzle.php?action=get` | GET | None | Fetches puzzle image URL and starts puzzle session |
+| `api/puzzle.php?action=health` | GET | None | Returns live JSON health & latency diagnostics for DB and Banana API |
 | `api/puzzle.php?action=verify` | POST | `answer`, `puzzle_id`, `difficulty`, `game_mode`, `time_taken`, `current_streak` | Verifies submitted digit, calculates score/streak bonuses, records attempt, checks instant achievements |
 | `api/puzzle.php?action=start_session` | POST | `game_mode`, `difficulty` | Initiates game session in database |
 | `api/puzzle.php?action=end_session` | POST | `session_id`, `score`, `puzzles_solved`, `puzzles_attempted`, `highest_streak`, `duration_seconds` | Finalizes round, records score and evaluates achievements |
 | `api/scores.php?action=leaderboard` | GET | `mode`, `difficulty`, `limit` | Returns top ranked players with avatars and filters |
+| `api/scores.php?action=export` | GET | `format` (`csv`\|`json`), `mode`, `difficulty` | Exports filtered leaderboard rankings as RFC 4180 CSV or JSON |
 | `api/scores.php?action=achievements` | GET | None | Returns all achievements and user unlock status |
 | `api/scores.php?action=user_stats` | GET | None (Auth) | Returns comprehensive player profile, records, and history |
-| `api/auth.php?action=status` | GET | None | Checks current user authentication status |
+| `api/auth.php?action=status` | GET | None | Checks current user authentication status & session/JWT metadata |
 | `api/auth.php?action=register` | POST | `username`, `password`, `avatar` | Creates new user account |
-| `api/auth.php?action=login` | POST | `username`, `password` | Authenticates user and returns JWT token |
+| `api/auth.php?action=login` | POST | `username`, `password` | Authenticates user, updates audit counters, and returns JWT token |
 | `api/auth.php?action=update_avatar` | POST | `avatar` | Updates player avatar |
-| `api/auth.php?action=logout` | POST | None | Terminates session |
+| `api/auth.php?action=logout` | POST | None | Terminates session and clears cookies |
+
+---
+
+## Enterprise Architecture Pillars
+
+1. **Event-Driven Architecture (`js/script.js`)**:
+   - Uses a decoupled Pub/Sub `AppEventBus` (`EventTarget` + `CustomEvent`) emitting `game:started`, `puzzle:loaded`, `puzzle:answered`, `achievement:unlocked`, `game:ended`, and `auth:changed`.
+   - Combines DOM UI events, keyboard listeners, asynchronous `setInterval` / `setTimeout` timers, `online` / `offline` connectivity events, and `visibilitychange` lifecycle events.
+2. **Interoperability (`api/puzzle.php`, `api/scores.php`)**:
+   - Consumes the external University of Bedfordshire Banana REST API (`https://marcconrad.com/uob/banana/api.php?out=json`) via HTTPS & cURL (with direct browser CORS fallback and SVG Data-URI offline fallback).
+   - Provides stateless JSON REST endpoints, `action=health` service diagnostics, and open-standards `action=export` downloads in **JSON** and **RFC 4180 CSV**.
+3. **Virtual Identity (`api/auth.php`, `api/jwt.php`, `api/session.php`)**:
+   - Bcrypt password hashing (`password_hash` / `password_verify`), signed HS256 JWT tokens (`Authorization: Bearer`), hardened `HttpOnly` + `SameSite=Lax` PHP sessions with `session_regenerate_id(true)`, login audit tracking (`last_login_at`, `login_count`), and client-side XSS escaping (`escapeHtml()`).
+4. **Version Control (Git / GitHub)**:
+   - Evolved across feature branches (`feature/jwt-auth`, `feature/banana-puzzle-arena`) using Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`) from v1.0 (Memory Match prototype) to v2.1 (Banana Puzzle Arena).
 
 ---
 
