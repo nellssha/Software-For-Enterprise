@@ -8,6 +8,40 @@
 'use strict';
 
 // ===================================================================
+// SECURITY & PUB/SUB EVENT BUS UTILITIES
+// ===================================================================
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Decoupled Pub/Sub Event Bus built on native EventTarget & CustomEvent.
+ * Coordinates domain events across Gameplay, Audio, Confetti, Leaderboard & Profile modules.
+ */
+class AppEventBus {
+  constructor() {
+    this.target = new EventTarget();
+  }
+
+  on(eventName, handler) {
+    const listener = (e) => handler(e.detail, e);
+    this.target.addEventListener(eventName, listener);
+    return () => this.target.removeEventListener(eventName, listener);
+  }
+
+  emit(eventName, detail = {}) {
+    this.target.dispatchEvent(new CustomEvent(eventName, { detail }));
+  }
+}
+
+const EventBus = new AppEventBus();
+
+// ===================================================================
 // CONSTANTS & CONFIGURATION
 // ===================================================================
 const API_BASE = 'api';
@@ -371,19 +405,32 @@ const AuthManager = {
       const res = await fetch(`${API_BASE}/auth.php?action=status`, {
         headers: this.getAuthHeaders()
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        throw new Error('Auth endpoint unavailable');
+      }
       const data = await res.json();
-      if (data.success && data.loggedIn) {
+      if (data.success && data.loggedIn && data.user) {
         app.currentUser = data.user;
-        this.renderUserUI();
+        app.authMeta = {
+          authType: data.auth_type || 'jwt',
+          tokenExpiresAt: data.token_expires_at || null
+        };
       } else {
+        // Clear invalid or expired JWT from localStorage if server rejected it
+        if (this.getToken()) {
+          this.setToken(null);
+        }
         app.currentUser = null;
-        this.renderUserUI();
+        app.authMeta = { authType: 'guest', tokenExpiresAt: null };
       }
     } catch (e) {
       console.warn('Status check failed:', e);
       app.currentUser = null;
-      this.renderUserUI();
+      app.authMeta = { authType: 'guest', tokenExpiresAt: null };
     }
+    this.renderUserUI();
+    EventBus.emit('auth:changed', { user: app.currentUser, authMeta: app.authMeta });
   },
 
   renderUserUI() {
@@ -392,15 +439,18 @@ const AuthManager = {
     const usernameEl = document.getElementById('profileUsername');
     const avatarEl = document.getElementById('profileAvatarIcon');
     const statusTextEl = document.getElementById('profileStatusText');
+    const identityMetaEl = document.getElementById('profileIdentityMeta');
 
     if (!container) return;
 
     if (app.currentUser) {
       const avatar = app.currentUser.avatar || '🍌';
+      const safeName = escapeHtml(app.currentUser.username);
+      const safeAvatar = escapeHtml(avatar);
       container.innerHTML = `
         <div class="user-badge" id="headerUserBadge" title="View Profile">
-          <span class="user-avatar-icon">${avatar}</span>
-          <span>${app.currentUser.username}</span>
+          <span class="user-avatar-icon">${safeAvatar}</span>
+          <span>${safeName}</span>
         </div>
         <button id="logoutBtn" class="btn btn-danger btn-sm" title="Sign Out">
           Log Out
@@ -418,7 +468,22 @@ const AuthManager = {
 
       if (usernameEl) usernameEl.textContent = app.currentUser.username;
       if (avatarEl) avatarEl.textContent = avatar;
-      if (statusTextEl) statusTextEl.textContent = 'Account active & sync enabled!';
+      if (statusTextEl) statusTextEl.textContent = 'Account active & cloud sync enabled!';
+      if (identityMetaEl) {
+        const authLabel = (app.authMeta && app.authMeta.authType === 'session')
+          ? 'PHP HttpOnly Session'
+          : 'JWT (HS256) + Session';
+        const lastLogin = app.currentUser.last_login_at
+          ? escapeHtml(String(app.currentUser.last_login_at).substring(0, 16))
+          : 'Active now';
+        const loginCount = app.currentUser.login_count || 1;
+        identityMetaEl.innerHTML = `
+          <span class="identity-pill">🔐 Auth: ${authLabel}</span>
+          <span class="identity-pill">🆔 Player #${escapeHtml(app.currentUser.id)}</span>
+          <span class="identity-pill">🕒 Last Login: ${lastLogin}</span>
+          <span class="identity-pill">🔁 Logins: ${escapeHtml(loginCount)}</span>
+        `;
+      }
       if (heroBtn) {
         heroBtn.textContent = 'Switch Avatar';
         heroBtn.onclick = () => {
@@ -440,6 +505,12 @@ const AuthManager = {
       if (usernameEl) usernameEl.textContent = 'Guest Player';
       if (avatarEl) avatarEl.textContent = '🍌';
       if (statusTextEl) statusTextEl.textContent = 'Log in to track your personal records, accuracy & achievements.';
+      if (identityMetaEl) {
+        identityMetaEl.innerHTML = `
+          <span class="identity-pill">🔐 Auth: Guest Session</span>
+          <span class="identity-pill">🆔 ID: Guest</span>
+        `;
+      }
       if (heroBtn) {
         heroBtn.textContent = 'Log In / Sign Up';
         heroBtn.onclick = () => AuthManager.openModal();
@@ -498,12 +569,14 @@ const AuthManager = {
       if (data.success) {
         this.setToken(data.token);
         app.currentUser = data.user;
+        app.authMeta = {
+          authType: data.auth_type || 'jwt',
+          tokenExpiresAt: data.token_expires_at || null
+        };
         this.renderUserUI();
         this.closeModal();
         showToast(data.message || 'Login successful!', 'success');
-        ProfileManager.loadProfile();
-        LeaderboardManager.loadLeaderboard();
-        AchievementsManager.loadAchievements();
+        EventBus.emit('auth:changed', { user: app.currentUser, action: 'login' });
       } else {
         alertBox.textContent = data.message || 'Login failed.';
         alertBox.className = 'puzzle-feedback-card incorrect';
@@ -528,12 +601,14 @@ const AuthManager = {
       if (data.success) {
         this.setToken(data.token);
         app.currentUser = data.user;
+        app.authMeta = {
+          authType: data.auth_type || 'jwt',
+          tokenExpiresAt: data.token_expires_at || null
+        };
         this.renderUserUI();
         this.closeModal();
         showToast(data.message || 'Account created!', 'success');
-        ProfileManager.loadProfile();
-        LeaderboardManager.loadLeaderboard();
-        AchievementsManager.loadAchievements();
+        EventBus.emit('auth:changed', { user: app.currentUser, action: 'register' });
       } else {
         alertBox.textContent = data.message || 'Registration failed.';
         alertBox.className = 'puzzle-feedback-card incorrect';
@@ -576,9 +651,10 @@ const AuthManager = {
     } catch (e) {}
     this.setToken(null);
     app.currentUser = null;
+    app.authMeta = { authType: 'guest', tokenExpiresAt: null };
     this.renderUserUI();
     showToast('Logged out successfully.', 'info');
-    ProfileManager.loadProfile();
+    EventBus.emit('auth:changed', { user: null, action: 'logout' });
   }
 };
 
@@ -905,6 +981,9 @@ const BananaGame = {
     // Update HUD display
     this.updateHUD();
 
+    // Emit domain event
+    EventBus.emit('game:started', { mode: this.mode, difficulty: this.difficulty });
+
     // Start timer loop immediately
     this.startTimer();
 
@@ -1166,25 +1245,53 @@ const BananaGame = {
 
     let puzzleData = null;
 
-    // Fetch with 3.5s timeout abort controller so it NEVER hangs indefinitely
+    // 1. Primary: Fetch from our PHP backend (with 7.5s timeout so external Banana API has time to respond)
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      const timeoutId = setTimeout(() => controller.abort(), 7500);
 
       const res = await fetch(`${API_BASE}/puzzle.php?action=get`, {
         headers: AuthManager.getAuthHeaders(),
         signal: controller.signal
       });
       clearTimeout(timeoutId);
-      const data = await res.json();
-      if (data && data.success && data.question) {
-        puzzleData = data;
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.success && data.question) {
+          puzzleData = data;
+        }
       }
     } catch (e) {
-      // Offline, network timeout or fetch error: fallback handled below
+      // PHP backend unavailable (e.g., opened via Live Server without XAMPP Apache) or network error
     }
 
-    // Zero-downtime client-side fallback if server didn't provide puzzle
+    // 2. Secondary: If PHP backend isn't running, fetch directly from Marc Conrad's Banana API (CORS enabled)
+    if (!puzzleData) {
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 6000);
+
+        const directRes = await fetch('https://marcconrad.com/uob/banana/api.php?out=json', {
+          signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        if (directRes.ok) {
+          const directData = await directRes.json();
+          if (directData && directData.question && directData.solution !== undefined) {
+            puzzleData = {
+              puzzle_id: 'direct_banana_' + Date.now(),
+              question: directData.question,
+              solution: Number(directData.solution),
+              is_fallback: false
+            };
+          }
+        }
+      } catch (e) {
+        // Direct Banana API unreachable; fall back to offline SVG puzzles below
+      }
+    }
+
+    // 3. Zero-downtime offline client-side fallback only if both backend and Banana API fail
     if (!puzzleData) {
       const randFallback = CLIENT_FALLBACK_PUZZLES[Math.floor(Math.random() * CLIENT_FALLBACK_PUZZLES.length)];
       puzzleData = {
@@ -1215,7 +1322,7 @@ const BananaGame = {
       if (puzzleImg.complete) {
         showImg();
       }
-      setTimeout(showImg, 1500);
+      setTimeout(showImg, 4000);
     }
 
     if (sourcePill) {
@@ -1223,6 +1330,28 @@ const BananaGame = {
         ? '<span>🛡️</span> Offline Challenge' 
         : '<span>🌐</span> Banana API Connected';
     }
+
+    EventBus.emit('puzzle:loaded', {
+      puzzleId: puzzleData.puzzle_id,
+      isFallback: Boolean(puzzleData.is_fallback)
+    });
+  },
+
+  buildLocalVerification(timeTaken) {
+    const isCorrect = this.selectedAnswer === this.currentPuzzle.solution;
+    const mult = DIFFICULTY_RULES[this.difficulty]?.multiplier || 1;
+    const basePts = Math.round(100 * mult);
+    const speedBonus = isCorrect && timeTaken < 8 ? 25 : 0;
+    return {
+      success: true,
+      correct: isCorrect,
+      correct_solution: this.currentPuzzle.solution,
+      points_earned: isCorrect ? basePts + speedBonus : 0,
+      speed_bonus: speedBonus,
+      new_streak: isCorrect ? this.currentStreak + 1 : 0,
+      can_retry: !isCorrect && this.difficulty === 'easy' && !this.canRetry,
+      new_achievements: []
+    };
   },
 
   async submitAnswer() {
@@ -1248,44 +1377,24 @@ const BananaGame = {
           fallback_solution: typeof this.currentPuzzle.solution === 'number' ? this.currentPuzzle.solution : null
         })
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        throw new Error('Backend verification unavailable');
+      }
       const data = await res.json();
 
       if (data && data.success) {
         this.handleVerificationResult(data);
+      } else if (typeof this.currentPuzzle.solution === 'number') {
+        this.handleVerificationResult(this.buildLocalVerification(timeTaken));
       } else {
-        // Fallback to local verification if solution is known
-        if (typeof this.currentPuzzle.solution === 'number') {
-          const isCorrect = this.selectedAnswer === this.currentPuzzle.solution;
-          this.handleVerificationResult({
-            success: true,
-            correct: isCorrect,
-            correct_solution: this.currentPuzzle.solution,
-            points_earned: isCorrect ? Math.round(100 * (DIFFICULTY_RULES[this.difficulty]?.multiplier || 1)) : 0,
-            speed_bonus: isCorrect && timeTaken < 8 ? 25 : 0,
-            new_streak: isCorrect ? this.currentStreak + 1 : 0,
-            can_retry: !isCorrect && this.difficulty === 'easy' && !this.canRetry,
-            new_achievements: []
-          });
-        } else {
-          showToast(data.message || 'Verification error.', 'error');
-          this.isSubmitting = false;
-          if (submitBtn) submitBtn.disabled = false;
-        }
+        showToast(data.message || 'Verification error.', 'error');
+        this.isSubmitting = false;
+        if (submitBtn) submitBtn.disabled = false;
       }
     } catch (e) {
-      // Local fallback verification in case of offline/network failure
       if (typeof this.currentPuzzle.solution === 'number') {
-        const isCorrect = this.selectedAnswer === this.currentPuzzle.solution;
-        this.handleVerificationResult({
-          success: true,
-          correct: isCorrect,
-          correct_solution: this.currentPuzzle.solution,
-          points_earned: isCorrect ? Math.round(100 * (DIFFICULTY_RULES[this.difficulty]?.multiplier || 1)) : 0,
-          speed_bonus: isCorrect && timeTaken < 8 ? 25 : 0,
-          new_streak: isCorrect ? this.currentStreak + 1 : 0,
-          can_retry: !isCorrect && this.difficulty === 'easy' && !this.canRetry,
-          new_achievements: []
-        });
+        this.handleVerificationResult(this.buildLocalVerification(timeTaken));
       } else {
         showToast('Network error verifying answer.', 'error');
         this.isSubmitting = false;
@@ -1300,18 +1409,19 @@ const BananaGame = {
     this.puzzlesAttempted++;
 
     if (data.correct) {
-      app.sound.playCorrect();
       this.puzzlesSolved++;
-      this.score += (data.points_earned || 0) + (data.speed_bonus || 0);
+      this.score += (data.points_earned || 0);
       this.currentStreak = data.new_streak;
       if (this.currentStreak > this.highestStreak) {
         this.highestStreak = this.currentStreak;
       }
 
-      // Streak fanfare
-      if (this.currentStreak >= 3) {
-        app.confetti.burst(35);
-      }
+      // Emit domain events for sound, confetti & observers
+      EventBus.emit('puzzle:answered', {
+        correct: true,
+        points: data.points_earned || 0,
+        streak: this.currentStreak
+      });
 
       // Time bonus for Time Challenge mode
       if (this.mode === 'time_challenge') {
@@ -1327,11 +1437,10 @@ const BananaGame = {
         feedback.style.display = 'block';
       }
 
-      // Awarded in-game achievements celebration
+      // Emit achievement unlock events
       if (data.new_achievements && data.new_achievements.length > 0) {
         data.new_achievements.forEach(ach => {
-          showToast(`🏆 Achievement Unlocked: ${ach.title}!`, 'success', 4000);
-          app.confetti.burst(60);
+          EventBus.emit('achievement:unlocked', { achievement: ach });
         });
       }
 
@@ -1342,15 +1451,19 @@ const BananaGame = {
       }, 1000);
 
     } else {
-      app.sound.playIncorrect();
       this.currentStreak = 0;
+      EventBus.emit('puzzle:answered', {
+        correct: false,
+        points: 0,
+        streak: 0
+      });
 
       if (data.can_retry) {
         this.isSubmitting = false;
         this.canRetry = true;
         if (submitBtn) submitBtn.disabled = false;
         if (feedback) {
-          feedback.innerHTML = `❌ <strong>Not quite!</strong> ${data.message || 'Try again!'}`;
+          feedback.innerHTML = `❌ <strong>Not quite!</strong> ${escapeHtml(data.message || 'Try again!')}`;
           feedback.className = 'puzzle-feedback-card incorrect';
           feedback.style.display = 'block';
         }
@@ -1365,7 +1478,7 @@ const BananaGame = {
       }
 
       if (feedback) {
-        feedback.innerHTML = `❌ <strong>Incorrect!</strong> The correct digit was <strong>${data.correct_solution}</strong>.`;
+        feedback.innerHTML = `❌ <strong>Incorrect!</strong> The correct digit was <strong>${escapeHtml(data.correct_solution)}</strong>.`;
         feedback.className = 'puzzle-feedback-card incorrect';
         feedback.style.display = 'block';
       }
@@ -1448,14 +1561,7 @@ const BananaGame = {
       console.warn('Failed to finalize session on server:', e);
     }
 
-    // Play victory sound & confetti if score > 300
-    if (this.score > 0) {
-      app.sound.playVictory();
-      app.confetti.burst(100);
-    }
-
-    // Show Results Modal
-    this.showResultsModal({
+    const resultsPayload = {
       reason,
       score: this.score,
       solved: this.puzzlesSolved,
@@ -1465,14 +1571,13 @@ const BananaGame = {
       duration: durationSeconds,
       rank: finalRank,
       achievements: unlockedAchievements
-    });
+    };
 
-    // Refresh leaderboard & profile in background
-    LeaderboardManager.loadLeaderboard();
-    if (app.currentUser) {
-      ProfileManager.loadProfile();
-      AchievementsManager.loadAchievements();
-    }
+    // Show Results Modal
+    this.showResultsModal(resultsPayload);
+
+    // Notify decoupled listeners (sound, confetti, leaderboard, profile, achievements)
+    EventBus.emit('game:ended', resultsPayload);
   },
 
   showResultsModal(results) {
@@ -1527,8 +1632,8 @@ const BananaGame = {
         achSection.style.display = 'block';
         achList.innerHTML = results.achievements.map(a => `
           <div class="results-achieve-item">
-            <span>${a.icon}</span>
-            <span><strong>${a.title}</strong> &bull; +${a.points_reward} pts</span>
+            <span>${escapeHtml(a.icon)}</span>
+            <span><strong>${escapeHtml(a.title)}</strong> &bull; +${escapeHtml(a.points_reward)} pts</span>
           </div>
         `).join('');
       } else {
@@ -1539,7 +1644,7 @@ const BananaGame = {
     const saveStatus = document.getElementById('resultsSaveStatus');
     if (saveStatus) {
       if (app.currentUser) {
-        saveStatus.innerHTML = `✅ Saved to player account <strong>${app.currentUser.username}</strong>!`;
+        saveStatus.innerHTML = `✅ Saved to player account <strong>${escapeHtml(app.currentUser.username)}</strong>!`;
       } else {
         saveStatus.innerHTML = `💡 Want to keep your scores & unlock badges? <a href="#" id="saveScorePromptLink" style="color:var(--banana-yellow); font-weight:700;">Create a free account!</a>`;
         const link = document.getElementById('saveScorePromptLink');
@@ -1566,6 +1671,16 @@ const LeaderboardManager = {
       refreshBtn.addEventListener('click', () => this.loadLeaderboard());
     }
 
+    const exportCsvBtn = document.getElementById('exportCsvBtn');
+    if (exportCsvBtn) {
+      exportCsvBtn.addEventListener('click', () => this.exportLeaderboard('csv'));
+    }
+
+    const exportJsonBtn = document.getElementById('exportJsonBtn');
+    if (exportJsonBtn) {
+      exportJsonBtn.addEventListener('click', () => this.exportLeaderboard('json'));
+    }
+
     const modeSelect = document.getElementById('filterModeSelect');
     if (modeSelect) {
       modeSelect.addEventListener('change', () => this.loadLeaderboard());
@@ -1575,6 +1690,16 @@ const LeaderboardManager = {
     if (diffSelect) {
       diffSelect.addEventListener('change', () => this.loadLeaderboard());
     }
+  },
+
+  exportLeaderboard(format = 'csv') {
+    const modeSelect = document.getElementById('filterModeSelect');
+    const diffSelect = document.getElementById('filterDifficultySelect');
+    const mode = modeSelect ? modeSelect.value : 'all';
+    const diff = diffSelect ? diffSelect.value : 'all';
+    const url = `${API_BASE}/scores.php?action=export&format=${encodeURIComponent(format)}&mode=${encodeURIComponent(mode)}&difficulty=${encodeURIComponent(diff)}`;
+    window.location.href = url;
+    showToast(`Exporting leaderboard (${format.toUpperCase()})...`, 'info', 2200);
   },
 
   async loadLeaderboard() {
@@ -1599,6 +1724,10 @@ const LeaderboardManager = {
       const res = await fetch(`${API_BASE}/scores.php?action=leaderboard&mode=${encodeURIComponent(mode)}&difficulty=${encodeURIComponent(diff)}`, {
         headers: AuthManager.getAuthHeaders()
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        throw new Error('PHP_BACKEND_UNAVAILABLE');
+      }
       const data = await res.json();
 
       if (data.success && data.leaderboard && data.leaderboard.length > 0) {
@@ -1618,14 +1747,14 @@ const LeaderboardManager = {
               <td>${rankBadge}</td>
               <td>
                 <div class="player-cell">
-                  <span style="font-size:1.3rem;">${row.avatar || '🍌'}</span>
-                  <span>${row.username}</span>
+                  <span style="font-size:1.3rem;">${escapeHtml(row.avatar || '🍌')}</span>
+                  <span>${escapeHtml(row.username)}</span>
                   ${userTag}
                 </div>
               </td>
               <td class="score-cell">${parseInt(row.score, 10).toLocaleString()}</td>
-              <td style="text-transform: capitalize;">${row.game_mode.replace('_', ' ')}</td>
-              <td style="text-transform: capitalize;">${row.difficulty}</td>
+              <td style="text-transform: capitalize;">${escapeHtml(String(row.game_mode).replace('_', ' '))}</td>
+              <td style="text-transform: capitalize;">${escapeHtml(row.difficulty)}</td>
               <td><strong>${row.puzzles_solved}</strong></td>
               <td>${parseFloat(row.accuracy).toFixed(0)}%</td>
               <td>${minutes}:${seconds}</td>
@@ -1643,10 +1772,14 @@ const LeaderboardManager = {
         `;
       }
     } catch (e) {
+      const isLiveServer = e.message === 'PHP_BACKEND_UNAVAILABLE' || window.location.protocol === 'file:' || ['5500', '5501'].includes(window.location.port);
+      const errMsg = isLiveServer
+        ? 'PHP backend is not running here. Start <strong>Apache</strong> in XAMPP Control Panel and open <code>http://localhost/Software-For-Enterprise/banana-puzzle-challenge/</code>.'
+        : 'Failed to load leaderboard. Please check your XAMPP Apache/MySQL connection.';
       tbody.innerHTML = `
         <tr>
           <td colspan="9" style="text-align:center; padding:20px; color:#f87171;">
-            Failed to load leaderboard. Please check your connection.
+            ${errMsg}
           </td>
         </tr>
       `;
@@ -1680,12 +1813,12 @@ const AchievementsManager = {
 
           return `
             <div class="achievement-card ${statusClass}">
-              <div class="achievement-icon">${ach.icon || '🏆'}</div>
+              <div class="achievement-icon">${escapeHtml(ach.icon || '🏆')}</div>
               <div class="achievement-body">
-                <h4>${ach.title}</h4>
-                <p>${ach.description}</p>
+                <h4>${escapeHtml(ach.title)}</h4>
+                <p>${escapeHtml(ach.description)}</p>
                 <div>
-                  <span class="achievement-badge-pts">+${ach.points_reward} pts</span>
+                  <span class="achievement-badge-pts">+${escapeHtml(ach.points_reward)} pts</span>
                   ${statusLabel}
                 </div>
               </div>
@@ -1808,13 +1941,13 @@ const ProfileManager = {
               return `
                 <tr>
                   <td>#${data.history.length - idx}</td>
-                  <td style="text-transform: capitalize;">${row.game_mode.replace('_', ' ')}</td>
-                  <td style="text-transform: capitalize;">${row.difficulty}</td>
+                  <td style="text-transform: capitalize;">${escapeHtml(String(row.game_mode).replace('_', ' '))}</td>
+                  <td style="text-transform: capitalize;">${escapeHtml(row.difficulty)}</td>
                   <td class="score-cell">${parseInt(row.score, 10).toLocaleString()}</td>
-                  <td><strong>${row.puzzles_solved}</strong></td>
+                  <td><strong>${escapeHtml(row.puzzles_solved)}</strong></td>
                   <td>${parseFloat(row.accuracy).toFixed(0)}%</td>
                   <td>${minutes}:${seconds}</td>
-                  <td style="color:#94a3b8; font-size:0.85rem;">${dateStr}</td>
+                  <td style="color:#94a3b8; font-size:0.85rem;">${escapeHtml(dateStr)}</td>
                 </tr>
               `;
             }).join('');
@@ -1842,21 +1975,75 @@ const app = {
   sound: new SoundManager(),
   confetti: new ConfettiSystem('confettiCanvas'),
   currentUser: null,
+  authMeta: { authType: 'guest', tokenExpiresAt: null },
 
   init() {
     this.bindNavigation();
     this.bindSoundToggle();
     this.bindAuthModals();
+    this.registerEventListeners();
 
     BananaGame.init();
     LeaderboardManager.init();
     ProfileManager.init();
 
-    // Check user authentication
-    AuthManager.checkStatus().then(() => {
+    // Check user authentication (emits auth:changed -> refreshes views)
+    AuthManager.checkStatus();
+  },
+
+  registerEventListeners() {
+    // 1. Pub/Sub Domain Event Subscribers
+    EventBus.on('puzzle:answered', ({ correct, streak }) => {
+      if (correct) {
+        this.sound.playCorrect();
+        if (streak >= 3) {
+          this.confetti.burst(35);
+        }
+      } else {
+        this.sound.playIncorrect();
+      }
+    });
+
+    EventBus.on('achievement:unlocked', ({ achievement }) => {
+      if (achievement && achievement.title) {
+        showToast(`🏆 Achievement Unlocked: ${achievement.title}!`, 'success', 4000);
+      }
+      this.confetti.burst(60);
+    });
+
+    EventBus.on('game:ended', ({ score }) => {
+      if (score > 0) {
+        this.sound.playVictory();
+        this.confetti.burst(100);
+      }
+      LeaderboardManager.loadLeaderboard();
+      if (this.currentUser) {
+        ProfileManager.loadProfile();
+        AchievementsManager.loadAchievements();
+      }
+    });
+
+    EventBus.on('auth:changed', () => {
       LeaderboardManager.loadLeaderboard();
       AchievementsManager.loadAchievements();
       ProfileManager.loadProfile();
+    });
+
+    // 2. Browser Network & Page Visibility Lifecycle Events
+    window.addEventListener('online', () => {
+      showToast('Back online! Live Banana API & cloud sync restored.', 'success', 2500);
+    });
+
+    window.addEventListener('offline', () => {
+      showToast('Offline detected — built-in SVG puzzle mode will keep you playing.', 'info', 3500);
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && BananaGame.status === 'playing') {
+        document.title = '⏸️ Banana Puzzle Arena (Timer Active)';
+      } else {
+        document.title = 'Banana Puzzle Arena';
+      }
     });
   },
 

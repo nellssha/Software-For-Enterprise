@@ -403,9 +403,17 @@
               Top Banana Puzzle champions ranked by highest score, puzzles solved &amp; accuracy.
             </p>
           </div>
-          <button id="refreshLeaderboardBtn" class="btn btn-secondary btn-sm">
-            <span>🔄</span> Refresh Rankings
-          </button>
+          <div class="leaderboard-actions-bar">
+            <button id="exportCsvBtn" class="btn btn-secondary btn-sm" title="Export filtered leaderboard as RFC 4180 CSV">
+              <span>📄</span> Export CSV
+            </button>
+            <button id="exportJsonBtn" class="btn btn-secondary btn-sm" title="Export filtered leaderboard as JSON">
+              <span>📦</span> Export JSON
+            </button>
+            <button id="refreshLeaderboardBtn" class="btn btn-secondary btn-sm">
+              <span>🔄</span> Refresh Rankings
+            </button>
+          </div>
         </div>
 
         <!-- Leaderboard Filter Controls -->
@@ -508,6 +516,10 @@
                 <span class="user-rank-badge" id="profileRankBadge">Banana Novice</span>
               </div>
               <p class="profile-joined-text" id="profileStatusText">Log in to track your personal records, accuracy &amp; achievements.</p>
+              <div class="identity-meta-row" id="profileIdentityMeta">
+                <span class="identity-pill">🔐 Auth: Guest Session</span>
+                <span class="identity-pill">🆔 ID: Guest</span>
+              </div>
             </div>
           </div>
 
@@ -775,6 +787,6 @@
   <div id="toastContainer" class="toast-container"></div>
 
   <!-- JavaScript Application -->
-  <script src="js/script.js?v=2.5"></script>
+  <script src="js/script.js?v=3.0"></script>
 </body>
 </html>

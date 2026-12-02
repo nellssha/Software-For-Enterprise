@@ -1,10 +1,7 @@
 <?php
 header('Content-Type: application/json; charset=utf-8');
 
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
-
+require_once __DIR__ . '/session.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/jwt.php';
 
@@ -32,69 +29,78 @@ if (isset($params['action']) && !empty($params['action'])) {
 $authUser = get_authenticated_user();
 $currentUserId = $authUser ? (int)$authUser['id'] : null;
 
+/**
+ * Shared query helper for fetching filtered leaderboard rows.
+ */
+function fetchLeaderboardRows(mysqli $conn, string $modeFilter, string $difficultyFilter, int $limit, ?int $currentUserId): array {
+    $whereClauses = [];
+    $types = '';
+    $bindParams = [];
+
+    if ($modeFilter !== 'all' && in_array($modeFilter, ['classic', 'time_challenge', 'practice'], true)) {
+        $whereClauses[] = 's.game_mode = ?';
+        $types .= 's';
+        $bindParams[] = $modeFilter;
+    }
+
+    if ($difficultyFilter !== 'all' && in_array($difficultyFilter, ['easy', 'medium', 'hard'], true)) {
+        $whereClauses[] = 's.difficulty = ?';
+        $types .= 's';
+        $bindParams[] = $difficultyFilter;
+    }
+
+    $whereSql = !empty($whereClauses) ? 'WHERE ' . implode(' AND ', $whereClauses) : '';
+
+    $sql = "
+        SELECT 
+            s.id AS score_id,
+            s.user_id,
+            u.username,
+            u.avatar,
+            s.score,
+            COALESCE(s.game_mode, 'classic') AS game_mode,
+            COALESCE(s.difficulty, 'medium') AS difficulty,
+            COALESCE(s.puzzles_solved, 0) AS puzzles_solved,
+            COALESCE(s.accuracy, 100.0) AS accuracy,
+            s.completion_time,
+            s.played_at
+        FROM scores s
+        JOIN users u ON s.user_id = u.id
+        {$whereSql}
+        ORDER BY s.score DESC, s.completion_time ASC, s.played_at ASC
+        LIMIT ?
+    ";
+
+    $types .= 'i';
+    $bindParams[] = $limit;
+
+    $stmt = $conn->prepare($sql);
+    if (!empty($types)) {
+        $stmt->bind_param($types, ...$bindParams);
+    }
+    $stmt->execute();
+    $result = $stmt->get_result();
+
+    $leaderboard = [];
+    $rank = 1;
+    while ($row = $result->fetch_assoc()) {
+        $row['rank'] = $rank++;
+        $row['is_current_user'] = ($currentUserId !== null && (int)$row['user_id'] === (int)$currentUserId);
+        $row['avatar'] = !empty($row['avatar']) ? $row['avatar'] : '🍌';
+        $leaderboard[] = $row;
+    }
+    $stmt->close();
+
+    return $leaderboard;
+}
+
 switch ($action) {
     case 'leaderboard':
         $limit = isset($_GET['limit']) ? min(100, max(5, (int)$_GET['limit'])) : 25;
         $modeFilter = strtolower($_GET['mode'] ?? 'all');
         $difficultyFilter = strtolower($_GET['difficulty'] ?? 'all');
 
-        $whereClauses = [];
-        $types = '';
-        $bindParams = [];
-
-        if ($modeFilter !== 'all' && in_array($modeFilter, ['classic', 'time_challenge', 'practice'])) {
-            $whereClauses[] = 's.game_mode = ?';
-            $types .= 's';
-            $bindParams[] = $modeFilter;
-        }
-
-        if ($difficultyFilter !== 'all' && in_array($difficultyFilter, ['easy', 'medium', 'hard'])) {
-            $whereClauses[] = 's.difficulty = ?';
-            $types .= 's';
-            $bindParams[] = $difficultyFilter;
-        }
-
-        $whereSql = !empty($whereClauses) ? 'WHERE ' . implode(' AND ', $whereClauses) : '';
-
-        $sql = "
-            SELECT 
-                s.id AS score_id,
-                s.user_id,
-                u.username,
-                u.avatar,
-                s.score,
-                COALESCE(s.game_mode, 'classic') AS game_mode,
-                COALESCE(s.difficulty, 'medium') AS difficulty,
-                COALESCE(s.puzzles_solved, 0) AS puzzles_solved,
-                COALESCE(s.accuracy, 100.0) AS accuracy,
-                s.completion_time,
-                s.played_at
-            FROM scores s
-            JOIN users u ON s.user_id = u.id
-            {$whereSql}
-            ORDER BY s.score DESC, s.completion_time ASC, s.played_at ASC
-            LIMIT ?
-        ";
-
-        $types .= 'i';
-        $bindParams[] = $limit;
-
-        $stmt = $conn->prepare($sql);
-        if (!empty($types)) {
-            $stmt->bind_param($types, ...$bindParams);
-        }
-        $stmt->execute();
-        $result = $stmt->get_result();
-
-        $leaderboard = [];
-        $rank = 1;
-        while ($row = $result->fetch_assoc()) {
-            $row['rank'] = $rank++;
-            $row['is_current_user'] = ($currentUserId !== null && (int)$row['user_id'] === (int)$currentUserId);
-            $row['avatar'] = !empty($row['avatar']) ? $row['avatar'] : '🍌';
-            $leaderboard[] = $row;
-        }
-        $stmt->close();
+        $leaderboard = fetchLeaderboardRows($conn, $modeFilter, $difficultyFilter, $limit, $currentUserId);
 
         sendResponse([
             'success' => true,
@@ -107,6 +113,49 @@ switch ($action) {
         ]);
         break;
 
+    case 'export':
+        $format = strtolower($_GET['format'] ?? 'json');
+        $limit = isset($_GET['limit']) ? min(200, max(5, (int)$_GET['limit'])) : 50;
+        $modeFilter = strtolower($_GET['mode'] ?? 'all');
+        $difficultyFilter = strtolower($_GET['difficulty'] ?? 'all');
+
+        $rows = fetchLeaderboardRows($conn, $modeFilter, $difficultyFilter, $limit, $currentUserId);
+
+        if ($format === 'csv') {
+            header('Content-Type: text/csv; charset=utf-8');
+            header('Content-Disposition: attachment; filename="banana-puzzle-leaderboard.csv"');
+            $out = fopen('php://output', 'w');
+            fputcsv($out, ['Rank', 'Player', 'Score', 'Game Mode', 'Difficulty', 'Puzzles Solved', 'Accuracy (%)', 'Duration (s)', 'Played At']);
+            foreach ($rows as $r) {
+                fputcsv($out, [
+                    $r['rank'],
+                    $r['username'],
+                    $r['score'],
+                    $r['game_mode'],
+                    $r['difficulty'],
+                    $r['puzzles_solved'],
+                    $r['accuracy'],
+                    $r['completion_time'],
+                    $r['played_at']
+                ]);
+            }
+            fclose($out);
+            exit;
+        }
+
+        header('Content-Disposition: attachment; filename="banana-puzzle-leaderboard.json"');
+        sendResponse([
+            'exported_at' => gmdate('c'),
+            'schema' => 'banana-puzzle-arena/leaderboard-v1',
+            'filters' => [
+                'mode' => $modeFilter,
+                'difficulty' => $difficultyFilter
+            ],
+            'total_entries' => count($rows),
+            'leaderboard' => $rows
+        ]);
+        break;
+
     case 'user_scores':
     case 'user_stats':
         if (!$currentUserId) {
@@ -114,7 +163,7 @@ switch ($action) {
         }
 
         // Profile info
-        $userStmt = $conn->prepare('SELECT id, username, avatar, created_at FROM users WHERE id = ? LIMIT 1');
+        $userStmt = $conn->prepare('SELECT id, username, avatar, created_at, last_login_at, login_count FROM users WHERE id = ? LIMIT 1');
         $userStmt->bind_param('i', $currentUserId);
         $userStmt->execute();
         $userProfile = $userStmt->get_result()->fetch_assoc();
@@ -209,11 +258,14 @@ switch ($action) {
 
         sendResponse([
             'success' => true,
+            'auth_type' => $authUser['auth_type'] ?? 'jwt',
             'user' => [
                 'id' => (int)$userProfile['id'],
                 'username' => $userProfile['username'],
                 'avatar' => $userProfile['avatar'] ?? '🍌',
-                'created_at' => $userProfile['created_at']
+                'created_at' => $userProfile['created_at'],
+                'last_login_at' => $userProfile['last_login_at'] ?? null,
+                'login_count' => (int)($userProfile['login_count'] ?? 0)
             ],
             'stats' => [
                 'total_games' => (int)($stats['total_games'] ?? 0),
