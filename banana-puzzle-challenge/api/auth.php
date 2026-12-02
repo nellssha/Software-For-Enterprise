@@ -1,10 +1,7 @@
 <?php
 header('Content-Type: application/json; charset=utf-8');
 
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
-
+require_once __DIR__ . '/session.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/jwt.php';
 
@@ -37,22 +34,26 @@ switch ($action) {
         $authUser = get_authenticated_user();
         if ($authUser) {
             $userId = (int)$authUser['id'];
-            $stmt = $conn->prepare('SELECT id, username, avatar, created_at FROM users WHERE id = ? LIMIT 1');
+            $stmt = $conn->prepare('SELECT id, username, avatar, created_at, last_login_at, login_count FROM users WHERE id = ? LIMIT 1');
             $stmt->bind_param('i', $userId);
             $stmt->execute();
             $userRow = $stmt->get_result()->fetch_assoc();
             $stmt->close();
 
             if ($userRow) {
+                $tokenExp = isset($authUser['exp']) ? gmdate('c', (int)$authUser['exp']) : null;
                 sendResponse([
                     'success' => true,
                     'loggedIn' => true,
                     'auth_type' => $authUser['auth_type'] ?? 'jwt',
+                    'token_expires_at' => $tokenExp,
                     'user' => [
                         'id' => (int)$userRow['id'],
                         'username' => $userRow['username'],
                         'avatar' => $userRow['avatar'] ?? '🍌',
-                        'created_at' => $userRow['created_at']
+                        'created_at' => $userRow['created_at'],
+                        'last_login_at' => $userRow['last_login_at'],
+                        'login_count' => (int)($userRow['login_count'] ?? 0)
                     ]
                 ]);
             }
@@ -99,7 +100,7 @@ switch ($action) {
         $passwordHash = password_hash($password, PASSWORD_DEFAULT);
 
         // Insert new user
-        $insertStmt = $conn->prepare('INSERT INTO users (username, password_hash, avatar) VALUES (?, ?, ?)');
+        $insertStmt = $conn->prepare('INSERT INTO users (username, password_hash, avatar, last_login_at, login_count) VALUES (?, ?, ?, NOW(), 1)');
         $insertStmt->bind_param('sss', $username, $passwordHash, $avatar);
         
         if ($insertStmt->execute()) {
@@ -116,15 +117,21 @@ switch ($action) {
                 'sub' => $userId,
                 'username' => $username
             ]);
+            $nowIso = date('Y-m-d H:i:s');
 
             sendResponse([
                 'success' => true,
                 'message' => 'Registration successful! Welcome to Banana Puzzle Arena, ' . $username . '!',
+                'auth_type' => 'jwt',
+                'token_expires_at' => gmdate('c', time() + JWT_EXPIRY_SECONDS),
                 'token' => $jwtToken,
                 'user' => [
                     'id' => $userId,
                     'username' => $username,
-                    'avatar' => $avatar
+                    'avatar' => $avatar,
+                    'created_at' => $nowIso,
+                    'last_login_at' => $nowIso,
+                    'login_count' => 1
                 ]
             ], 201);
         } else {
@@ -141,32 +148,44 @@ switch ($action) {
             sendResponse(['success' => false, 'message' => 'Username and password are required.'], 400);
         }
 
-        $stmt = $conn->prepare('SELECT id, username, password_hash, avatar FROM users WHERE username = ? LIMIT 1');
+        $stmt = $conn->prepare('SELECT id, username, password_hash, avatar, created_at, login_count FROM users WHERE username = ? LIMIT 1');
         $stmt->bind_param('s', $username);
         $stmt->execute();
         $result = $stmt->get_result();
 
         if ($user = $result->fetch_assoc()) {
             $stmt->close();
+            //  verifying psw safely
             if (password_verify($password, $user['password_hash'])) {
                 session_regenerate_id(true);
                 $_SESSION['user_id'] = $user['id'];
                 $_SESSION['username'] = $user['username'];
 
+                $updateLoginStmt = $conn->prepare('UPDATE users SET last_login_at = NOW(), login_count = login_count + 1 WHERE id = ?');
+                $userIdInt = (int)$user['id'];
+                $updateLoginStmt->bind_param('i', $userIdInt);
+                $updateLoginStmt->execute();
+                $updateLoginStmt->close();
+
                 // Generate JWT Token
                 $jwtToken = jwt_encode([
-                    'sub' => (int)$user['id'],
+                    'sub' => $userIdInt,
                     'username' => $user['username']
                 ]);
 
                 sendResponse([
                     'success' => true,
                     'message' => 'Welcome back, ' . $user['username'] . '!',
+                    'auth_type' => 'jwt',
+                    'token_expires_at' => gmdate('c', time() + JWT_EXPIRY_SECONDS),
                     'token' => $jwtToken,
                     'user' => [
-                        'id' => (int)$user['id'],
+                        'id' => $userIdInt,
                         'username' => $user['username'],
-                        'avatar' => $user['avatar'] ?? '🍌'
+                        'avatar' => $user['avatar'] ?? '🍌',
+                        'created_at' => $user['created_at'],
+                        'last_login_at' => date('Y-m-d H:i:s'),
+                        'login_count' => (int)($user['login_count'] ?? 0) + 1
                     ]
                 ]);
             } else {

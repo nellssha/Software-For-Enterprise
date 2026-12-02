@@ -3,15 +3,23 @@ require_once __DIR__ . '/db.php';
 
 echo "Initializing Banana Puzzle Game database...\n";
 
-// 1. Ensure users table has avatar column if missing
-try {
-    $res = $conn->query("SHOW COLUMNS FROM users LIKE 'avatar'");
-    if ($res->num_rows === 0) {
-        $conn->query("ALTER TABLE users ADD COLUMN avatar VARCHAR(50) DEFAULT '🍌' AFTER password_hash");
-        echo "Added avatar column to users table.\n";
+// 1. Ensure users table has avatar and login audit columns if missing
+$userColumnsToAdd = [
+    'avatar' => "ALTER TABLE users ADD COLUMN avatar VARCHAR(50) DEFAULT '🍌' AFTER password_hash",
+    'last_login_at' => "ALTER TABLE users ADD COLUMN last_login_at TIMESTAMP NULL DEFAULT NULL AFTER created_at",
+    'login_count' => "ALTER TABLE users ADD COLUMN login_count INT NOT NULL DEFAULT 0 AFTER last_login_at"
+];
+
+foreach ($userColumnsToAdd as $col => $sql) {
+    try {
+        $res = $conn->query("SHOW COLUMNS FROM users LIKE '{$col}'");
+        if ($res->num_rows === 0) {
+            $conn->query($sql);
+            echo "Added {$col} column to users table.\n";
+        }
+    } catch (Exception $e) {
+        echo "Notice on users.{$col}: " . $e->getMessage() . "\n";
     }
-} catch (Exception $e) {
-    echo "Notice on users table: " . $e->getMessage() . "\n";
 }
 
 // 2. Expand scores table with game_mode, difficulty, puzzles_solved, accuracy if missing

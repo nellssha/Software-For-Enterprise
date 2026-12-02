@@ -1,10 +1,7 @@
 <?php
 header('Content-Type: application/json; charset=utf-8');
 
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
-
+require_once __DIR__ . '/session.php';
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/jwt.php';
 
@@ -236,12 +233,65 @@ function checkAndAwardAchievements($conn, $userId, $context = []) {
 }
 
 switch ($action) {
+    case 'health':
+        $dbConnected = false;
+        try {
+            $dbConnected = $conn && $conn->ping();
+        } catch (Throwable $t) {
+            $dbConnected = false;
+        }
+
+        $apiUrl = 'https://marcconrad.com/uob/banana/api.php?out=json';
+        $apiReachable = false;
+        $apiLatencyMs = null;
+        $httpCode = 0;
+
+        if (function_exists('curl_init')) {
+            $start = microtime(true);
+            $ch = curl_init($apiUrl);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 4);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+            curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+            $res = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            $apiLatencyMs = (int)round((microtime(true) - $start) * 1000);
+            $apiReachable = ($httpCode === 200 && !empty($res));
+        }
+
+        sendResponse([
+            'success' => true,
+            'status' => ($dbConnected && $apiReachable) ? 'healthy' : 'degraded',
+            'timestamp' => gmdate('c'),
+            'services' => [
+                'database' => [
+                    'connected' => $dbConnected,
+                    'engine' => 'MySQL'
+                ],
+                'external_banana_api' => [
+                    'endpoint' => 'https://marcconrad.com/uob/banana/api.php?out=json',
+                    'reachable' => $apiReachable,
+                    'http_status' => $httpCode,
+                    'latency_ms' => $apiLatencyMs
+                ],
+                'php' => [
+                    'version' => PHP_VERSION,
+                    'curl_enabled' => function_exists('curl_init'),
+                    'openssl_enabled' => extension_loaded('openssl'),
+                    'mysqli_enabled' => extension_loaded('mysqli')
+                ]
+            ]
+        ]);
+        break;
+
     case 'get':
         $apiUrl = 'https://marcconrad.com/uob/banana/api.php?out=json';
         $fetched = false;
         $puzzleData = null;
 
-        // Fetch via cURL
+        // Fetch via cURL (http request via curl protocol)
         if (function_exists('curl_init')) {
             $ch = curl_init($apiUrl);
             curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
@@ -249,11 +299,12 @@ switch ($action) {
             curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 4);
             curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
             curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+            curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
             curl_setopt($ch, CURLOPT_USERAGENT, 'BananaPuzzleGame/2.0');
             $response = curl_exec($ch);
             $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
             curl_close($ch);
-
+            // parsing external json data format
             if ($httpCode === 200 && !empty($response)) {
                 $decoded = json_decode($response, true);
                 if (is_array($decoded) && isset($decoded['question']) && isset($decoded['solution'])) {
@@ -327,13 +378,22 @@ switch ($action) {
             ], 400);
         }
 
-        if (!isset($params['answer']) || $params['answer'] === '') {
-            sendResponse(['success' => false, 'message' => 'Please provide your answer.'], 400);
+        if (!isset($params['answer']) || $params['answer'] === '' || !is_numeric($params['answer'])) {
+            sendResponse(['success' => false, 'message' => 'Please provide a valid single-digit answer (0-9).'], 400);
         }
 
         $userAnswer = (int)$params['answer'];
+        if ($userAnswer < 0 || $userAnswer > 9) {
+            sendResponse(['success' => false, 'message' => 'Answer must be a digit between 0 and 9.'], 400);
+        }
         $difficulty = strtolower($params['difficulty'] ?? 'medium');
+        if (!in_array($difficulty, ['easy', 'medium', 'hard'], true)) {
+            $difficulty = 'medium';
+        }
         $gameMode = strtolower($params['game_mode'] ?? 'classic');
+        if (!in_array($gameMode, ['classic', 'time_challenge', 'practice'], true)) {
+            $gameMode = 'classic';
+        }
         $timeTaken = isset($params['time_taken']) ? max(0.1, (float)$params['time_taken']) : 5.0;
         $currentStreak = isset($params['current_streak']) ? max(0, (int)$params['current_streak']) : 0;
         $sessionId = isset($params['session_id']) ? (int)$params['session_id'] : null;
@@ -407,7 +467,7 @@ switch ($action) {
                 VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
             ");
             $isCorrectInt = $isCorrect ? 1 : 0;
-            $recordStmt->bind_param('iiiiddi', $sessionId, $currentUserId, $userAnswer, $correctSolution, $isCorrectInt, $timeTaken, $pointsEarned);
+            $recordStmt->bind_param('iiiidii', $sessionId, $currentUserId, $userAnswer, $correctSolution, $isCorrectInt, $timeTaken, $pointsEarned);
             $recordStmt->execute();
             $recordStmt->close();
         } catch (Exception $e) {
@@ -519,21 +579,23 @@ switch ($action) {
                     (user_id, game_mode, difficulty, score, puzzles_solved, puzzles_attempted, highest_streak, duration_seconds, completed_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())
                 ");
-                $stmt->bind_param('issiiii', $currentUserId, $gameMode, $difficulty, $score, $puzzlesSolved, $puzzlesAttempted, $highestStreak, $durationSeconds);
+                $stmt->bind_param('issiiiii', $currentUserId, $gameMode, $difficulty, $score, $puzzlesSolved, $puzzlesAttempted, $highestStreak, $durationSeconds);
                 $stmt->execute();
                 $sessionId = $stmt->insert_id;
                 $stmt->close();
             }
 
-            // Record in scores table
-            $scoreStmt = $conn->prepare("
-                INSERT INTO scores 
-                (user_id, score, game_mode, difficulty, puzzles_solved, accuracy, completion_time, played_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
-            ");
-            $scoreStmt->bind_param('iissidi', $currentUserId, $score, $gameMode, $difficulty, $puzzlesSolved, $accuracy, $durationSeconds);
-            $scoreStmt->execute();
-            $scoreStmt->close();
+            // Record in scores table only if player attempted at least one puzzle or scored points
+            if ($puzzlesAttempted > 0 || $score > 0) {
+                $scoreStmt = $conn->prepare("
+                    INSERT INTO scores 
+                    (user_id, score, game_mode, difficulty, puzzles_solved, accuracy, completion_time, played_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
+                ");
+                $scoreStmt->bind_param('iissidi', $currentUserId, $score, $gameMode, $difficulty, $puzzlesSolved, $accuracy, $durationSeconds);
+                $scoreStmt->execute();
+                $scoreStmt->close();
+            }
 
             // Calculate user rank
             $rankStmt = $conn->prepare("

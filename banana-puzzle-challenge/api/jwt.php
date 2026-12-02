@@ -1,6 +1,6 @@
 <?php
 /**
- * JSON Web Token (JWT) Helper Module (RFC 7519)
+ * JSON Web Token (JWT) Helper Module 
  * Provides HS256 token generation, signature verification, and bearer extraction.
  */
 
